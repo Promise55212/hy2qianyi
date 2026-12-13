@@ -9,11 +9,11 @@
 - Debian 11+ / Ubuntu 20.04+，root、Python 3.10+、systemd、nftables、OpenSSL、curl、ss。两台均已部署标准 hy2jieshu 443 主节点，管理库版本和原生脚本 SHA 必须一致。工具不安装或升级 Hysteria 核心。
 - **默认随迁源节点各域名的 TLS 证书链和配对私钥。** 目标主节点允许原来使用不同域名。程序在改写业务前校验证书链、有效期、SAN 和私钥配对，优先使用目标已有的有效同域证书。需要写入的证书随业务事务提交或回滚。目标使用自己的 ACME 账户和续期配置。接管后为迁入域名配置续期，或在迁移前通过 DNS-01 给目标签发独立同域证书。ACME 账户、DNS API 凭据和 WG 私钥分别由各机器管理。
 - **WG-NAT 复用目标机已有的同名 WG 接口及独立 Peer**。先按 hy2jieshu 的 vpswg.sh / natjichang.sh 配置目标出口并建立一个目标 NAT 节点，验证握手、fail-closed 定时保护和 oif 策略路由。工具会采用目标 mark、table、优先级，不修改 NAT 出口机，不会把源机 WG 私钥复制过去。源、目标共用同一 Peer 会引起出口切换，应使用不同 Peer。
-- 迁入端口如有 TCP 业务、未知 UDP 监听、自定义 unit/drop-in、独立 portbw 或暂停策略，会在替换前拒绝。portbw 需另行按其管理流程配置，不会自动移植 tc/qdisc。
-- 有 HY2 手工黑名单时，目标需先安装同版本 hy2-guard。支持 IPv4/IPv6 CIDR，合并并保留目标原有黑名单和其他端口状态；不支持手工修改本项目拥有的 nft 表。
-- 原生 hy2_traffic 为可选组件。源已有统计时，源和目标都须通过 hy2jieshu 的原生流程预先安装统计组件。用 `sha256sum /usr/local/sbin/hy2_traffic` 核对当前支持的版本。导出读取原生分钟定时器的最新持久采样。缺少组件或版本不符时，预检在替换业务前停止。
-  - [`traffic.py`（`1d16b21`）](https://github.com/Promise55212/hy2jieshu/blob/1d16b2145db4e7132a0a91fba27558fba3dc8c67/traffic.py)，SHA-256 `d5193696ce49c4c6f73532869438b50ff9fc2510f356f2bbfad53bf665486306`。
-  - [`traffic.py`（`43c7c7d`）](https://github.com/Promise55212/hy2jieshu/blob/43c7c7df729bc6e71de734eb83a6960db8de7aac/traffic.py)，SHA-256 `ee047bbe398136de0effb1e626768e2dac078b74f0c185cffcb40c27f299caa3`。
+- 两端 Hysteria 实际版本须一致。迁入端口有 TCP 业务、未知 UDP 监听、自定义 unit/drop-in 或手动暂停时拒绝迁移。请勿同时修改节点、防火墙、限速、证书或 WG 配置。
+- 源机限速及 PORTBW_OWNER 不随迁。保留目标健康的独立 TBF 策略。目标节点专属、孤立、异常或无法确认归属的限速须先处理。
+- HY2 黑白名单按迁入端口完整替换。源端无对应条目会清除被替换节点的旧条目，目标独有端口保留。无节点归属的目标名单会阻止迁移。源有名单时目标须先启用匹配的 hy2-guard。支持 IPv4/IPv6 CIDR。
+- 可选的统计和名单组件采用 [hy2jieshu eeb3fa5](https://github.com/Promise55212/hy2jieshu/tree/eeb3fa5b92f041b9b9224972bb994a92b614d2ac) 的原生版本。源有每日历史时，两端须预装匹配版本的 hy2_traffic。脚本校验程序 SHA-256，版本不符时请先对齐。
+- 快照格式 4 要求两端使用同一版本迁移工具。旧格式 2、3 仅用于恢复未完成事务。目标未发现迁入域名的 ACME 登记会提示检查，工具不修改 DNS、ACME 账户或续期配置。
 
 ## Windows 一键迁移
 
@@ -29,7 +29,7 @@
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $body = $client.DownloadData('https://raw.githubusercontent.com/Promise55212/hy2qianyi/main/hy2qianyi.ps1')
         $hash = ([BitConverter]::ToString($sha256.ComputeHash($body))).Replace('-', '').ToLowerInvariant()
-        if ($hash -ne '0ceabe0b66874c72907c114b98adcbed6b9da80db474a38d7dde3c07bfcddb82') { throw '启动脚本校验失败，请重新打开 README 获取最新命令。' }
+        if ($hash -ne 'e6befe8c246199f85e139cbc76096f2ed62d9a353c58eb9e29518b8a1ab6f1b7') { throw '启动脚本校验失败，请重新打开 README 获取最新命令。' }
     }
     finally {
         [Net.ServicePointManager]::SecurityProtocol = $previousTls
@@ -58,7 +58,7 @@
   trap 'exit 129' HUP
   curl --proto '=https' -fsSL --max-time 90 \
     https://raw.githubusercontent.com/Promise55212/hy2qianyi/main/hy2qianyi.py -o "$d/hy2qianyi.py"
-  printf '%s  %s\n' '75979f4853cb788185afbec70abfbc6267a995f139db2c1ed8b9ed8d7880ea90' "$d/hy2qianyi.py" | sha256sum -c -
+  printf '%s  %s\n' 'bc5efe2a597ba2db15edd6102d00a24ad668cd638be46ccf6e9221b719ef8435' "$d/hy2qianyi.py" | sha256sum -c -
   python3 -I -B "$d/hy2qianyi.py" send
 )
 ```
@@ -69,9 +69,9 @@
 
 ## 带走什么
 
-保留原链接、密码、Salamander、到期时间、IP 限制、配额总量、快照时计费已用量、剩余额度及重置周期。目标原生库会执行已经到期的配额重置。来源 IP 黏性集合在新机从空集合开始，回滚则恢复旧目标集合的剩余有效期。
+保留原链接、密码、Salamander、到期时间、IP 限制、配额总量、快照时计费已用量、剩余额度及重置周期。保持原有无周期状态，包括手动添加配额或续期后仍无周期的节点。目标原生库会执行已经到期的配额重置，零余额仍会阻断访问。来源 IP 黏性集合在新机从空集合开始，回滚则恢复旧目标集合的剩余有效期。
 
-每日统计携带最近 30 个北京时间自然日的最新已保存采样。源机导出后产生的用量仍留在源机；DNS 并行期两机分别计数。同端口的每日历史采用源机记录，目标其他节点历史保留。**不要为补历史重复导入旧快照，否则会覆盖新目标已经增长的计费用量。**
+每日统计携带最近 30 个北京时间自然日的最新已保存采样。源机导出后产生的用量仍留在源机；DNS 并行期两机分别计数。同端口的每日历史采用源机记录，目标其他节点历史保留。记账窗口以北京时间当天和已有最大日期中较晚者为准。导入前检测同端口重复实例（主节点按密码，临时节点按密码与创建时间），命中任意一个即整批拒绝，无强制覆盖选项。
 
 主密码文件、配置、元数据、默认值、发布订阅和需要部署的 TLS 证书共同进入目标事务。改写前仅封闭本轮 UDP 端口；失败时恢复旧目标数据与服务。独有端口不停止，SSH 端口不受本轮 UDP 防护规则影响。程序同时拒绝迁入端口上的 TCP 监听，避免其他双协议策略影响已有 TCP 服务。
 
@@ -93,4 +93,4 @@ Linux：`python3 -B -m unittest discover -s tests -v`
 
 Windows PowerShell：`.\tests\test_windows_relay.ps1`
 
-[本轮真实机器验收](tests/REAL_MACHINE_ACCEPTANCE_2026-11-17.md) 明确记录实际通过、失败及未测边界。测试样例均为虚构地址与凭据，仓库不包含机器快照或真实密钥。
+[旧版真实机器验收](tests/REAL_MACHINE_ACCEPTANCE_2026-11-17.md) 明确记录实际通过、失败及未测边界。测试样例均为虚构地址与凭据，仓库不包含机器快照或真实密钥。
