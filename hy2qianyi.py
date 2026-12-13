@@ -42,6 +42,7 @@ STATE = "/var/lib/hy2"
 LOCK_DIR = "/run/hy2"
 XRAY_DIR = "/etc/hysteria"
 CERT_ROOT = Path("/etc/hysteria/certs")
+ACME_ROOT = Path("/root/.acme.sh")
 XRAY = "/usr/local/bin/hysteria"
 SYSTEMD = "/etc/systemd/system"
 LIB = "/usr/local/lib/hy2"
@@ -2130,9 +2131,13 @@ def apply_bundle(host, packet):
         if target_tls:
             print(f"已导入 {len(target_tls)} 个域名的 TLS 证书。", flush=True)
         for domain in sorted(tls_domains(nodes)):
-            if not any((Path("/root/.acme.sh") / (domain + suffix) / (domain + ".conf")).is_file()
-                       for suffix in ("", "_ecc")):
-                print(f"⚠️ {domain} 未发现目标 ACME 续期登记，切换 DNS 后请核实证书续期。", flush=True)
+            try:
+                registered = any((ACME_ROOT / (domain + suffix) / (domain + ".conf")).is_file()
+                                 for suffix in ("", "_ecc"))
+            except OSError:
+                registered = False
+            if not registered:
+                print(f"⚠️ {domain} 未能确认目标 ACME 续期登记，切换 DNS 后请核实证书续期。", flush=True)
         if requested_bans or requested_allowed:
             print(f"已接续 {len(requested_bans)} 条源机黑名单、{len(requested_allowed)} 条白名单。", flush=True)
         if daily_plan is not None:

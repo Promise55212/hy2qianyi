@@ -255,7 +255,7 @@ class TransactionTests(unittest.TestCase):
         main = {"meta": str(state / "main/main.env"), "config": str(cfg / "main.yaml"),
                 "url": str(root / "main.url"), "password": str(state / "main/main.password")}
         updates = dict(STATE=str(state), LOCK_DIR=str(run), SYSTEMD=str(systemd), XRAY_DIR=str(cfg),
-                       CERT_ROOT=cert_root,
+                       CERT_ROOT=cert_root, ACME_ROOT=root / "acme",
                        MAIN_FILES=main, MAIN_SUB=str(root / "main.sub"), MAIN_DEFAULTS=str(root / "defaults"),
                        JOURNAL=str(state / ".hy2qianyi-recovery.json"), LEGACY={},
                        permit_file=lambda table: run / f"{table}.permit")
