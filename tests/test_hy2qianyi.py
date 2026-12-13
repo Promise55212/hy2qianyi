@@ -58,7 +58,9 @@ def node(tag, port, *, quota=False, iplimit=False, nat=False, label="source",
     url = f"hy2://{quote(password, safe='')}@{domain}:{port}/?sni={domain}#{quote(title)}"
     owner = dict(PORT=str(port), OWNER_KIND="manual" if main else "temp", OWNER_TAG="" if main else tag)
     limits = dict(owner, ORIGINAL_LIMIT_BYTES="100", SAVED_USED_BYTES="60", LIMIT_BYTES="40",
-                  REBUILD_PENDING="0", RESET_INTERVAL_SECONDS="2592000", NEXT_RESET_EPOCH="9999999999") if quota else None
+                  REBUILD_PENDING="0", RESET_INTERVAL_SECONDS="0", NEXT_RESET_EPOCH="0",
+                  CREATED_EPOCH=str(int(time.time())), LAST_RESET_EPOCH="0", USED_BYTES="60", LEFT_BYTES="40",
+                  DURATION_SECONDS=meta.get("DURATION_SECONDS", "0"), EXPIRE_EPOCH=meta.get("EXPIRE_EPOCH", "0")) if quota else None
     slots = dict(owner, IP_VERSION="4", IP_LIMIT="2", IP_STICKY_SECONDS="120") if iplimit else None
     result = q.Node(tag, port, meta, "", url, limits, slots)
     result.config = render(result)
@@ -98,7 +100,7 @@ def packet(nodes, origin="a" * 64, **extra):
     tls = {domain: {name: base64.b64encode(raw).decode() for name, raw in tls_fixture(domain).items()}
            for domain in {n.meta["HY_DOMAIN"] for n in nodes}}
     fields = dict(format=q.FORMAT, origin=origin, profile={"test": "profile"},
-                  nodes=[asdict(n) for n in nodes], blacklist=[], daily=None, tls=tls)
+                  nodes=[asdict(n) for n in nodes], blacklist=[], whitelist=[], daily=None, tls=tls)
     fields.update(extra)
     return q.encode_json(fields)
 
@@ -183,7 +185,7 @@ class FakeHost(q.Host):
         if set(self.inspect_owners(set(by_port), by_port)) != set(by_port):
             raise q.MigrationError("simulated listener check")
 
-    def check_optional_policies(self, _ports):
+    def check_optional_policies(self, _ports, *, source=False):
         pass
 
     def adapt_nat(self, value):
@@ -216,7 +218,10 @@ class FakeHost(q.Host):
         return set(self.fences)
 
     def source_blacklist(self, _ports):
-        return set()
+        return set(), set()
+
+    def guard_verify(self):
+        return None
 
     def source_daily(self, _nodes):
         return None
@@ -250,7 +255,7 @@ class TransactionTests(unittest.TestCase):
         main = {"meta": str(state / "main/main.env"), "config": str(cfg / "main.yaml"),
                 "url": str(root / "main.url"), "password": str(state / "main/main.password")}
         updates = dict(STATE=str(state), LOCK_DIR=str(run), SYSTEMD=str(systemd), XRAY_DIR=str(cfg),
-                       CERT_ROOT=cert_root,
+                       CERT_ROOT=cert_root, ACME_ROOT=root / "acme",
                        MAIN_FILES=main, MAIN_SUB=str(root / "main.sub"), MAIN_DEFAULTS=str(root / "defaults"),
                        JOURNAL=str(state / ".hy2qianyi-recovery.json"), LEGACY={},
                        permit_file=lambda table: run / f"{table}.permit")
@@ -432,9 +437,72 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.host.actions, [])
         self.assert_clean()
 
+    def test_dead_stop_markers_only_for_journal_nodes(self):
+        old_marker = Path(q.LOCK_DIR) / f"stoppost-preserve.{self.old.tag}"
+        other_marker = Path(q.LOCK_DIR) / f"stoppost-preserve.{self.keep.tag}"
+        for marker in (old_marker, other_marker):
+            marker.write_text("2147483647")
+        tx = dict(new=[asdict(self.main)], old=[dict(node=asdict(self.old))])
+        q.clean_dead_markers(tx)
+        self.assertFalse(old_marker.exists())
+        self.assertTrue(other_marker.exists())
+        old_marker.write_text(str(os.getpid()))
+        with self.assertRaises(q.MigrationError):
+            q.clean_dead_markers(tx)
+        self.assertTrue(old_marker.exists())
+
+    def test_identical_instance_rejected_even_after_tag_change(self):
+        for values in ([self.main], [node("main", 443), self.old]):
+            with self.subTest(size=len(values)), self.assertRaisesRegex(q.MigrationError, "重复导入"):
+                q.apply_bundle(self.host, packet(values))
+        repeated = node("hy2-temp-renamed", 40000, label="target")
+        repeated.meta.update({k: self.old.meta[k] for k in ("CREATE_EPOCH", "EXPIRE_EPOCH")})
+        with self.assertRaisesRegex(q.MigrationError, "重复导入"):
+            q.apply_bundle(self.host, packet([node("main", 443), repeated]))
+        self.assertEqual(self.current(40000).quota["LIMIT_BYTES"], "40")
+        self.assert_clean()
+
+    def test_quota_snapshot_mirrors_live_bytes_and_keeps_cycle(self):
+        for span, step in ((0, 0), (6000000, 0), (6000000, 2592000)):
+            n = node("hy2-temp-new", 40002, quota=True)
+            start = int(n.meta["CREATE_EPOCH"])
+            n.meta.update(DURATION_SECONDS="6000000", EXPIRE_EPOCH=str(start+6000000))
+            qmeta = n.quota
+            anchor = start + 2
+            qmeta.update(CREATED_EPOCH=str(anchor), DURATION_SECONDS=str(span),
+                         EXPIRE_EPOCH=str(start+span if span else 0),
+                         RESET_INTERVAL_SECONDS=str(step), NEXT_RESET_EPOCH=str(anchor+step if step else 0))
+            original = dict(qmeta)
+            for used in (75, 100):
+                status = "active" if used < 100 else "exhausted"
+                with patch.object(self.host, "native", return_value=f"{status}|100|{used}|{100-used}"):
+                    self.host.capture_quota(n)
+                q.validate_snapshot(n)
+                self.assertEqual(qmeta, dict(original, SAVED_USED_BYTES=str(used), USED_BYTES=str(used),
+                                             LEFT_BYTES=str(100-used), LIMIT_BYTES=str(100-used),
+                                             LAST_SAVE_EPOCH=qmeta["LAST_SAVE_EPOCH"]))
+            qmeta["NEXT_RESET_EPOCH"] = str(anchor + step + 1)
+            with self.assertRaises(q.MigrationError):
+                q.validate_snapshot(n)
+
+    def test_daily_verification_checks_high_water_on_clock_rollback(self):
+        now = dt.datetime.now(dt.timezone.utc).date()
+        later = (now + dt.timedelta(days=3)).isoformat()
+        counts = dict(upload=27, download=42)
+        actual = dict(key="k", days={})
+        module = SimpleNamespace(TZ=dt.timezone.utc, load_state=lambda _: {"users": {"main": actual}},
+                                 discover=lambda *_: {"main": {"key": "k"}},
+                                 accounting_day=lambda today, days: max(today, dt.date.fromisoformat(max(days))))
+        plan = {"incoming": {"main": dict(key="k", days={later: counts})}}
+        with patch.object(q, "secure_read", return_value=b""), patch.object(self.host, "daily_module", return_value=module):
+            with self.assertRaisesRegex(q.MigrationError, "历史不完整"):
+                self.host.verify_daily(plan)
+            actual["days"][later] = counts
+            self.host.verify_daily(plan)
+
     def test_expired_transfer_node_preserves_existing_target_node(self):
         old = node("hy2-temp-expiring", 40000)
-        old.meta["EXPIRE_EPOCH"] = "1"
+        old.meta.update(CREATE_EPOCH="1", EXPIRE_EPOCH="7201")
         q.apply_bundle(self.host, packet([node("main", 443), old]))
         self.assertEqual(self.current(40000).url, self.old.url)
         self.assert_clean()
@@ -663,10 +731,10 @@ def discover(root, now):
                   old=[dict(node=asdict(self.main), active=True, enabled=True, slots=[])],
                   defaults="", main_subscription="", daily=plan)
         with patch.multiple(q, TRAFFIC_PROGRAM=str(program), PREVIOUS_TRAFFIC_SHA256=q.sha(previous)):
-            for version in (q.LEGACY_JOURNAL_FORMAT, q.FORMAT):
+            for version in (q.LEGACY_JOURNAL_FORMAT, 3, q.FORMAT):
                 with self.subTest(format=version):
                     journal = dict(tx, format=version)
-                    if version == q.FORMAT:
+                    if version >= 3:
                         journal["target_tls"] = {}
                     q.journal_write(journal)
                     q.recover_target(self.host)
@@ -744,7 +812,7 @@ class ValidationTests(unittest.TestCase):
 
     def test_bundle_does_not_include_wireguard_private_key(self):
         raw = q.decode_json(packet([node("main", 443), node("hy2-temp-nat", 40000, nat=True)]))
-        self.assertEqual(set(raw), {"format", "origin", "profile", "nodes", "blacklist", "daily", "tls"})
+        self.assertEqual(set(raw), {"format", "origin", "profile", "nodes", "blacklist", "whitelist", "daily", "tls"})
         self.assertNotIn("PrivateKey", q.encode_json(raw).decode())
         self.assertNotIn("/etc/wireguard/", q.encode_json(raw).decode())
 
@@ -788,6 +856,10 @@ class NativeAdapterTests(unittest.TestCase):
 
     def nat_host(self, *, handshake=None, wrong_peer=False, prohibit=True):
         host = q.Host(Path("/run"))
+        # Unit tests must not read the runner's real WireGuard registry.
+        registry = patch.object(q, "exists", return_value=False)
+        registry.start()
+        self.addCleanup(registry.stop)
         now = int(time.time())
         handshake = now if handshake is None else handshake
         def run(*args, **kwargs):
@@ -836,6 +908,36 @@ class NativeAdapterTests(unittest.TestCase):
             with self.assertRaises(q.MigrationError):
                 self.nat_host(prohibit=False).adapt_nat(node("hy2-temp-nat", 40000, nat=True))
 
+    def test_tbf_independent_owner_and_orphan(self):
+        host = q.Host(Path("/run"))
+        rule = dict(revision="c"*32, base=dict(up=10, down=12), auto=None)
+        config = dict(version=1, iface="eth0", ports={"443": rule})
+        devices = [dict(ifname="pbwtu443", ifalias="portbw-tbf:1:443:up")]
+        directions = {d: dict(healthy=True) for d in ("up", "down")}
+
+        def run(*args, **kwargs):
+            if args[0] == "ip":
+                rows = devices
+            elif args[0] == "tc":
+                rows = []
+            else:
+                rows = [dict(port=443, policy=rule, directions=directions)]
+            return SimpleNamespace(stdout=q.encode_json(rows).decode())
+
+        with patch.object(host, "run", side_effect=run), patch.object(q, "exists", return_value=True), \
+                patch.object(q, "secure_read", side_effect=lambda p: q.encode_json(config)), \
+                patch.object(q, "sha", return_value="747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3"):
+            host.check_tbf({443})
+            directions["up"]["healthy"] = False
+            with self.assertRaisesRegex(q.MigrationError, "内核不一致"):
+                host.check_tbf({443})
+            rule["owner"] = "a"*32
+            with self.assertRaisesRegex(q.MigrationError, "专属限速"):
+                host.check_tbf({443})
+            config["ports"].clear()
+            with self.assertRaisesRegex(q.MigrationError, "孤立"):
+                host.check_tbf({443})
+
     def test_target_tcp_service_on_selected_udp_port_is_rejected(self):
         host = q.Host(Path("/run"))
         with patch.object(host, "run", return_value=SimpleNamespace(stdout='LISTEN 0 128 0.0.0.0:40000 0.0.0.0:* users:(("sshd",pid=10,fd=3))\n')):
@@ -852,7 +954,7 @@ class GuardDataTests(unittest.TestCase):
         host = q.Host(Path("/unused-migration-test"))
         with patch.object(host, "guard_verify", return_value=previous), \
                 patch.object(q, "exists", return_value=False):
-            plan = host.prepare_blacklist(requested)
+            plan = host.prepare_blacklist(requested, set(), {443, 40002, 40003}, set())
         original, before, additions = q.ban_plan_state(plan, {443, 40002, 40003})
         self.assertEqual(original, previous)
         self.assertEqual(before, {(45000, "192.0.2.0/24")})
@@ -867,6 +969,22 @@ class GuardDataTests(unittest.TestCase):
         state, entries = q.guard_state(merged)
         self.assertEqual(state["paused"], [40001])
         self.assertEqual(entries, {(40001, "192.0.2.0/24"), (40000, "2001:db8::/32"), (443, "198.51.100.5/32")})
+
+    def test_replacement_clears_old_rules_and_preserves_other_nodes(self):
+        host = q.Host(Path("/unused"))
+        previous = q.encode_json(dict(schema=1, paused=[45000],
+            bans={"443": ["192.0.2.1/32"], "45000": ["192.0.2.0/24"]},
+            allowed={"443": ["192.0.2.2/32"], "45000": ["2001:db8::/64"]}))
+        ports = {443, 40000}
+        with patch.object(host, "guard_verify", return_value=previous), patch.object(q, "exists", return_value=False):
+            with self.assertRaisesRegex(q.MigrationError, "无节点归属"):
+                host.prepare_blacklist(set(), set(), ports, set())
+            plan = host.prepare_blacklist(set(), {(40000, "203.0.113.0/24")}, ports, {443})
+        state = q.decode_json(q.guard_after(plan, ports))
+        self.assertEqual(state["paused"], [45000])
+        self.assertEqual(state["bans"], {"45000": ["192.0.2.0/24"]})
+        self.assertEqual(state["allowed"], {"40000": ["203.0.113.0/24"], "45000": ["2001:db8::/64"]})
+        self.assertEqual(base64.b64decode(plan["previous"]), previous)
 
     def test_noncanonical_network_and_foreign_port_are_rejected(self):
         with self.assertRaises((q.MigrationError, ValueError)):
@@ -1035,7 +1153,7 @@ class ExportCleanupTests(unittest.TestCase):
         with patch.object(q, "exists", return_value=False), \
                 patch.object(host, "blacklist_lock", side_effect=AssertionError("must not create a lock")), \
                 patch.object(host, "guard_verify", return_value=None):
-            self.assertEqual(host.source_blacklist({443}), set())
+            self.assertEqual(host.source_blacklist({443}), (set(), set()))
 
     def test_guard_state_without_native_lock_is_rejected_read_only(self):
         host = q.Host(Path("/unused"))
