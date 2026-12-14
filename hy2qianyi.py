@@ -30,7 +30,7 @@ from types import ModuleType
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
-FORMAT = 4
+FORMAT = 5
 LEGACY_JOURNAL_FORMAT = 2
 MAX_PACKET = 32 * 1024 * 1024
 MAX_STATE_FILE = 1024 * 1024
@@ -676,7 +676,7 @@ def validate_tls_backup(tls, nodes):
 def decode_bundle(packet):
     bundle = decode_json(packet)
     fields = {"format", "profile", "nodes", "origin", "tls"}
-    require(isinstance(bundle, dict) and set(bundle) == fields | {"blacklist", "whitelist", "daily"}
+    require(isinstance(bundle, dict) and set(bundle) == fields | {"blacklist", "whitelist", "daily", "dedicated"}
             and bundle["format"] == FORMAT and isinstance(bundle["origin"], str) and HEX.fullmatch(bundle["origin"]),
             "迁移包版本不支持")
     require(isinstance(bundle["nodes"], list) and 1 <= len(bundle["nodes"]) <= 512
@@ -697,7 +697,10 @@ def decode_bundle(packet):
         validate_daily_payload(daily, nodes)
     validate_tls_bundle(bundle["tls"], nodes)
     allowed = ban_entries(bundle["whitelist"], {node.port for node in nodes})
-    return bundle["origin"], bundle["profile"], nodes, (bans, allowed), daily, bundle["tls"]
+    dedicated = bundle["dedicated"]
+    require(isinstance(dedicated, list) and all(isinstance(k, str) for k in dedicated)
+            and set(dedicated) <= rule_keys(bans, allowed), "迁移名单归属无效")
+    return bundle["origin"], bundle["profile"], nodes, (bans, allowed, dedicated), daily, bundle["tls"]
 
 
 def normalized_unit(text):
@@ -871,12 +874,12 @@ class Host:
         return {item["table"]["name"] for item in data["nftables"]
                 if "table" in item and item["table"].get("family") == "inet"}
 
-    def check_optional_policies(self, ports, *, source=False):
+    def check_optional_policies(self, ports, *, source=None):
         tables = self.tables()
         paused = {port for port in ports if f"pause_hy2_{port}" in tables}
         require(not paused, f"待迁端口有暂停策略 {sorted(paused)}")
-        if source:
-            return
+        if source is not None:
+            return self.check_tbf(ports, source)
         tbf = self.check_tbf(ports)
         for path in Path("/var/lib/socks5-manager/nodes").glob("*.json"):
             require(int(decode_json(secure_read(path))["port"]) not in ports, "目标端口有 SOCKS5 节点")
@@ -897,29 +900,40 @@ class Host:
 
 
 
-    def check_tbf(self, ports):
+    def check_tbf(self, ports, source=None):
         path = Path("/var/lib/portbw-tbf/policies.json")
         configured = exists(path)
         config = decode_json(secure_read(path)) if configured else None
         policies = {}
         if configured:
-            require(isinstance(config, dict) and config.get("version") == 1 and isinstance(config.get("ports"), dict)
-                    and IFACE.fullmatch(config.get("iface", "")), "目标 TBF 状态异常")
+            require(isinstance(config, dict) and type(config.get("version")) is int and config["version"] == 1
+                    and isinstance(config.get("ports"), dict) and isinstance(config.get("iface"), str)
+                    and IFACE.fullmatch(config.get("iface", "")), "TBF 状态异常")
             policies = config["ports"]
             for key in policies:
                 number(key, "TBF 端口", 1, 65535)
         managed = set()
         for port in ports:
+            if source is not None:
+                validate_tbf_owner(source[port].meta, port)
             if str(port) not in policies:
                 continue
             rule = policies[str(port)]
-            require(isinstance(rule, dict) and "owner" not in rule,
-                    f"目标端口 {port} 有节点专属限速，请先单独处理")
+            require(isinstance(rule, dict), f"端口 {port} TBF 配置异常")
+            if "owner" in rule:
+                require(valid_token(rule["owner"]), f"端口 {port} 限速归属异常")
+                require(source is not None, f"目标端口 {port} 有节点专属限速，请先单独处理")
+                require(rule["owner"] == source[port].meta.get("PORTBW_OWNER"), f"源端口 {port} 限速归属不匹配")
             base = rule.get("base")
             require(isinstance(base, dict) and set(base) == {"up", "down"}
                     and all(type(v) is int and v >= 0 for v in base.values()) and any(base.values())
-                    and re.fullmatch("[0-9a-f]{32}", rule.get("revision", "")), f"端口 {port} TBF 配置异常")
+                    and valid_token(rule.get("revision")), f"端口 {port} TBF 配置异常")
             managed.add(port)
+        program = "/usr/local/lib/portbw-tbf/portbw.py"
+        if source is not None:
+            if managed:
+                require(sha(secure_read(program)) in TBF_HASHES, "源限速组件版本不支持")
+            return  # Source limits are never exported or executed.
         devices = decode_json(self.run("ip", "-j", "link", "show").stdout)
         for dev in devices:
             for name, pattern in (("ifalias", r"portbw-tbf:1:(\d+):(up|down)"), ("ifname", r"pbwt[ud](\d+)")):
@@ -937,8 +951,7 @@ class Host:
                     if port in ports:
                         require(port in managed and config["iface"] == iface, f"目标端口 {port} 存在孤立 TBF 过滤器")
         if managed:
-            program = "/usr/local/lib/portbw-tbf/portbw.py"
-            require(sha(secure_read(program)) == "747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3",
+            require(sha(secure_read(program)) in TBF_HASHES,
                     "目标限速组件版本不支持")
             rows = decode_json(self.run("python3", "-I", program, "list", "--json", env={
                 "PORTBW_STATE_DIR": str(path.parent), "PORTBW_RUN_DIR": "/run/portbw-tbf"}).stdout)
@@ -1278,7 +1291,7 @@ WantedBy=multi-user.target
             result.setdefault(port, set()).update(pids)
         return result
 
-    def check_optional_policies(self, ports, *, source=False):
+    def check_optional_policies(self, ports, *, source=None):
         tbf = super().check_optional_policies(ports, source=source)
         state_path = Path(STATE) / "manual-guard/state.json"
         paused = set()
@@ -1502,6 +1515,11 @@ Host = Hy2Host
 GUARD_PROGRAM = "/usr/local/sbin/hy2-guard"
 GUARD_STATE = "/var/lib/hy2/manual-guard/state.json"
 GUARD_TABLE = "hy2_manual_guard"
+OWNED_GUARD_SHA = "3e7fa06deb167282dc4113ec71a147a8fcc2b038fc9bbba1145aaf39553caa33"
+TBF_HASHES = {
+    "747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3",
+    "c0cc2cc88fc5a4dd40ce12e29badd6657bd2e6c3b301902a2277e8af66cc8b01",
+}
 GUARD_SHA = "059db3931d4e95a8ac2e17ca6bd8d222d7d59f7a9c268d1d0b7d8b81bc4e99f9"
 V3_GUARD_SHA = "134131cabeae43901309629478964d315bedcc6055c33e320de6ccfe0b4c8e73"
 
@@ -1523,9 +1541,40 @@ def blacklist_files():
     return {Path(GUARD_STATE)}
 
 
+def valid_token(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) is not None
+
+
+def validate_tbf_owner(meta, port):
+    require("PORTBW_OWNER" not in meta or valid_token(meta["PORTBW_OWNER"]), f"端口 {port} PORTBW_OWNER 异常")
+
+
+def guard_instance(node):
+    # hy2-guard.instance uses the final tag and the local main install epoch.
+    fields = ("TAG", "CREATE_EPOCH", "INSTALL_EPOCH", "PORT", "MAIN_PORT", "PASSWORD", "MAIN_PASSWORD")
+    return sha("\0".join(node.meta.get(field, "") for field in fields).encode())[:32]
+
+
+def rule_keys(bans, allowed):
+    return {f"ban:{p}:{net}" for p, net in bans} | {f"allow:{p}" for p, _ in allowed}
+
+
+def rule_port(key):
+    return int(key.split(":")[1])
+
+
+def owned_rules(state, ports, nodes):
+    keys = {key for key in state.get("owners", {}) if rule_port(key) in ports}
+    for key in keys:
+        port = rule_port(key)
+        require(port in nodes and state["owners"][key] == guard_instance(nodes[port]),
+                f"端口 {port} 防火墙归属失配")
+    return keys
+
+
 def guard_state(raw):
     value = decode_json(raw)
-    require(isinstance(value, dict) and set(value) - {"allowed"} == {"schema", "paused", "bans"}
+    require(isinstance(value, dict) and set(value) - {"allowed", "owners"} == {"schema", "paused", "bans"}
             and value["schema"] == 1 and isinstance(value["paused"], list)
             and isinstance(value["bans"], dict), "HY2 手工防火墙状态异常")
     require(all(type(p) is int and 1 <= p <= 65535 for p in value["paused"]), "暂停列表异常")
@@ -1541,17 +1590,25 @@ def guard_state(raw):
         for net in nets:
             ban_entry(int(port), net)
     require(len(entries) <= MAX_BANS and sum(map(len, allowed.values())) <= MAX_BANS, "名单过多")
+    owners = value.get("owners", {})
+    keys = rule_keys(entries, allowed_entries(value)) | {f"pause:{p}" for p in value["paused"]}
+    require(isinstance(owners, dict) and owners.keys() <= keys and all(map(valid_token, owners.values())),
+            "防火墙归属标记异常")
     return value, entries
 
 
 def ban_plan_state(plan, ports):
-    require(isinstance(plan, dict) and set(plan) in ({"previous", "entries"}, {"previous", "entries", "allowed"})
+    require(isinstance(plan, dict) and set(plan) in (
+            {"previous", "entries"}, {"previous", "entries", "allowed"}, {"previous", "entries", "allowed", "owners"})
             and isinstance(plan["previous"], str), "黑名单恢复记录异常")
     previous = base64.b64decode(plan["previous"], validate=True)
     _, before = guard_state(previous)
     additions = ban_entries(plan["entries"], ports)
     if "allowed" in plan:
-        ban_entries(plan["allowed"], ports)
+        allowed = ban_entries(plan["allowed"], ports)
+        owners = plan.get("owners", {})
+        require(isinstance(owners, dict) and owners.keys() <= rule_keys(additions, allowed)
+                and all(map(valid_token, owners.values())), "名单恢复归属异常")
     return previous, before, additions
 
 
@@ -1578,6 +1635,10 @@ def guard_after(plan, ports):
             mapping.pop(str(port), None)
         for port, net in sorted(rows):
             mapping.setdefault(str(port), []).append(net)
+    owners = {k: v for k, v in state.pop("owners", {}).items() if rule_port(k) not in ports}
+    owners.update(plan.get("owners", {}))
+    if owners:
+        state["owners"] = owners
     after = encode_json(state)
     guard_state(after)
     return after
@@ -1591,6 +1652,11 @@ def verify_guard_rules(raw, state, entries):
         for family in (4, 6):
             subset = [n for n in nets if ipaddress.ip_network(n).version == family]
             expected[f"hy2-guard-allow:{port}:{family}"] = ("input", int(port), subset)
+
+    for key, token in state.get("owners", {}).items():
+        for suffix in ((":4", ":6") if key.startswith("allow:") else ("",)):
+            name = "hy2-guard-" + key + suffix
+            expected[f"{name} jieshu-node:{token}"] = expected.pop(name)
 
     def network(value):
         if isinstance(value, dict):
@@ -1620,7 +1686,7 @@ def verify_guard_rules(raw, state, entries):
             require(match == {"left": {"meta": {"key": "iifname"}}, "op": "!=", "right": "lo"},
                     "暂停规则异常")
         elif not nets:
-            require(match == {"left": {"meta": {"key": "nfproto"}}, "op": "==", "right": "ipv"+comment[-1]},
+            require(match == {"left": {"meta": {"key": "nfproto"}}, "op": "==", "right": "ipv"+comment.split()[0][-1]},
                     "白名单协议族异常")
         else:
             proto = "ip" if ipaddress.ip_network(nets[0]).version == 4 else "ip6"
@@ -1654,7 +1720,8 @@ class GuardHost(Host):
 
     def trusted_guard(self, program):
         digest = sha(program)
-        return digest == GUARD_SHA or (getattr(self, "legacy_guard", False) and digest == V3_GUARD_SHA)
+        return digest in {GUARD_SHA, OWNED_GUARD_SHA} or (
+            getattr(self, "legacy_guard", False) and digest == V3_GUARD_SHA)
 
     def guard_verify(self):
         if not exists(GUARD_STATE):
@@ -1662,34 +1729,43 @@ class GuardHost(Host):
             return None
         previous = secure_read(GUARD_STATE)
         state, entries = guard_state(previous)
-        require(self.trusted_guard(secure_read(GUARD_PROGRAM)), "请先对齐 hy2-guard 版本")
+        program = secure_read(GUARD_PROGRAM)
+        require(not state.get("owners") or sha(program) == OWNED_GUARD_SHA, "防火墙版本与归属不匹配")
+        require(self.trusted_guard(program), "请先对齐 hy2-guard 版本")
         require(self.active("hy2-manual-guard.service") and self.enabled("hy2-manual-guard.service"),
                 "hy2-manual-guard 服务未就绪")
         raw = decode_json(self.run("nft", "-j", "list", "table", "inet", GUARD_TABLE).stdout)
         verify_guard_rules(raw, state, entries)
         return previous
 
-    def source_blacklist(self, ports):
+    def source_blacklist(self, nodes):
+        ports = set(nodes)
         lock_exists = exists("/run/lock/hy2-manual-guard.lock")
         require(lock_exists or not exists(GUARD_STATE), "源手工防火墙缺少原生锁，请先检查组件")
         with self.blacklist_lock() if lock_exists else contextlib.nullcontext():
             previous = self.guard_verify()
             if previous is None:
-                return set(), set()
+                return set(), set(), set()
             state, bans = guard_state(previous)
-            return ({x for x in bans if x[0] in ports}, {x for x in allowed_entries(state) if x[0] in ports})
+            return ({x for x in bans if x[0] in ports}, {x for x in allowed_entries(state) if x[0] in ports},
+                    owned_rules(state, ports, nodes))
 
-    def prepare_blacklist(self, requested, allowed, ports, owned):
+    def prepare_blacklist(self, requested, allowed, ports, old_by_port, owners=None):
         previous = self.guard_verify()
         if previous is None:
             require(not requested and not allowed, "源含名单：目标需安装并启用匹配版本的 hy2-guard")
             return None
         state, before = guard_state(previous)
-        require(not ({p for p, _ in before | allowed_entries(state)} & (ports - owned)),
+        require(not ({p for p, _ in before | allowed_entries(state)} & (ports - set(old_by_port))),
                 "迁入端口存在无节点归属的名单")
+        owned_rules(state, ports, old_by_port)
+        if owners:
+            require(sha(secure_read(GUARD_PROGRAM)) == OWNED_GUARD_SHA, "目标防火墙不支持实例归属，请先升级")
         require(not exists(pending_file(Path(GUARD_STATE))), "手工防火墙有未完成写入")
         plan = {"previous": base64.b64encode(previous).decode(), "entries": [list(x) for x in sorted(requested)],
                 "allowed": [list(x) for x in sorted(allowed)]}
+        if owners:
+            plan["owners"] = owners
         if guard_state(guard_after(plan, ports)) == (state, before):
             return None
         return plan
@@ -1703,6 +1779,8 @@ class GuardHost(Host):
     def guard_apply(self):
         program = secure_read(GUARD_PROGRAM)
         require(self.trusted_guard(program), "hy2-guard 版本改变")
+        require(not guard_state(secure_read(GUARD_STATE))[0].get("owners") or sha(program) == OWNED_GUARD_SHA,
+                "防火墙版本不支持恢复实例归属")
         module = ModuleType("hy2qianyi_guard")
         exec(compile(program, GUARD_PROGRAM, "exec"), module.__dict__)
         module.apply(module.load())
@@ -1763,7 +1841,7 @@ def source_bundle(host):
         nodes = [host.read_node(entry) for entry in current.values()
                  if entry.main or entry.expiry > now]
         by_port = {node.port: node for node in nodes}
-        host.check_optional_policies(set(by_port), source=True)
+        host.check_optional_policies(set(by_port), source=by_port)
         listeners = host.inspect_owners(set(by_port), by_port)
         for node in nodes:
             host.check_unit(node)
@@ -1772,16 +1850,18 @@ def source_bundle(host):
             host.policy_state(node)
             host.capture_quota(node)
             validate_snapshot(node)
+        blacklist, whitelist, dedicated = host.source_blacklist(by_port)
+        for node in nodes:
             for key in LOCAL_NODE_FIELDS + (LOCAL_MAIN_FIELDS if node.main else ()):
                 node.meta.pop(key, None)
         profile = host.profile(any(node.nat for node in nodes))
-        blacklist, whitelist = host.source_blacklist(set(by_port))
         daily = host.source_daily(nodes)
         tls = host.source_tls(nodes)
         validate_tls_bundle(tls, nodes)
         require(len(blacklist) <= MAX_BANS, "待迁黑名单条目超过大小限制")
         packet = encode_json({"format": FORMAT, "origin": host.identity(), "profile": profile,
-                              "nodes": [asdict(node) for node in nodes], "blacklist": sorted(blacklist), "whitelist": sorted(whitelist),
+                              "dedicated": sorted(dedicated), "nodes": [asdict(node) for node in nodes],
+                              "blacklist": sorted(blacklist), "whitelist": sorted(whitelist),
                               "daily": daily, "tls": tls})
         require(len(packet) <= MAX_PACKET and len(nodes) <= 512, "节点数量或迁移包超过限制")
         return packet
@@ -1801,7 +1881,7 @@ def journal_read():
     data = decode_json(secure_read(JOURNAL, MAX_PACKET * 2))
     fields = {"format", "fence", "phase", "new", "old", "defaults", "main_subscription"}
     require(isinstance(data, dict) and type(data.get("format")) is int
-            and data["format"] in {FORMAT, 3, LEGACY_JOURNAL_FORMAT}, "恢复文件版本不支持")
+            and data["format"] in {FORMAT, 4, 3, LEGACY_JOURNAL_FORMAT}, "恢复文件版本不支持")
     if data["format"] >= 3:
         fields.add("target_tls")
     require(set(data) - {"blacklist", "daily"} == fields
@@ -1822,6 +1902,8 @@ def journal_read():
         base64.b64decode(data[key], validate=True)
     if "blacklist" in data:
         ban_plan_state(data["blacklist"], {node.port for node in new})
+        by_port = {node.port: node for node in new}
+        owned_rules(data["blacklist"], set(by_port), by_port)
     if "daily" in data:
         validate_daily_plan(data["daily"], new, [node for _, node in old])
     if "target_tls" in data:
@@ -1980,7 +2062,7 @@ def publish_target(host, tx, *, recovering=False):
 
 def apply_bundle(host, packet):
     origin, profile, all_incoming, rules, daily, tls = decode_bundle(packet)
-    all_bans, all_allowed = rules
+    all_bans, all_allowed, dedicated = rules
     with host.temp_lock(), preserve_stops(host, {n.port for n in all_incoming}), host.blacklist_lock():
         require(not exists(JOURNAL) and not exists(pending_file(Path(JOURNAL))),
                 "目标机还有未完成的接管，请先运行 recover")
@@ -2015,11 +2097,14 @@ def apply_bundle(host, packet):
             old = [host.read_node(entry) for entry in conflicts.values()]
             for previous in old:
                 validate_snapshot(previous)
+                validate_tbf_owner(previous.meta, previous.port)
             old_by_port = {node.port: node for node in old}
             old_by_unit = {node.unit: node for node in old}
             host.inspect_owners(ports, old_by_port)
             requested_allowed = {entry for entry in all_allowed if entry[0] in ports}
-            blacklist = host.prepare_blacklist(requested_bans, requested_allowed, ports, set(old_by_port))
+            new_by_port = {node.port: node for node in nodes}
+            owners = {key: guard_instance(new_by_port[rule_port(key)]) for key in dedicated if rule_port(key) in ports}
+            blacklist = host.prepare_blacklist(requested_bans, requested_allowed, ports, old_by_port, owners)
             paths = {path for node in old for path in node.paths().values()}
             for node in old:
                 host.check_unit(node)
@@ -2171,7 +2256,7 @@ def recover_target(host):
             return
         tx = journal_read()
         clean_dead_markers(tx)
-        host.legacy_guard = tx["format"] < FORMAT
+        host.legacy_guard = tx["format"] < 4
         with host.blacklist_lock() if "blacklist" in tx else contextlib.nullcontext():
             if tx["phase"] == "publish":
                 publish_target(host, tx, recovering=True)
