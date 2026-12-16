@@ -1518,6 +1518,7 @@ GUARD_STATE = "/var/lib/hy2/manual-guard/state.json"
 GUARD_TABLE = "hy2_manual_guard"
 OWNED_GUARD_SHA = "3e7fa06deb167282dc4113ec71a147a8fcc2b038fc9bbba1145aaf39553caa33"
 TBF_HASHES = {
+    "a3ddb2b6c524315132f5f58b07495746094739640e769e04075d42ee30e7bfce",
     "747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3",
     "c0cc2cc88fc5a4dd40ce12e29badd6657bd2e6c3b301902a2277e8af66cc8b01",
 }
