@@ -927,6 +927,7 @@ class NativeAdapterTests(unittest.TestCase):
         with patch.object(host, "run", side_effect=run), patch.object(q, "exists", return_value=True), \
                 patch.object(q, "secure_read", side_effect=lambda p: q.encode_json(config)), \
                 patch.object(q, "sha", return_value="747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3"):
+            self.assertIn("a3ddb2b6c524315132f5f58b07495746094739640e769e04075d42ee30e7bfce", q.TBF_HASHES)
             for digest in q.TBF_HASHES:
                 with patch.object(q, "sha", return_value=digest):
                     self.assertEqual(host.check_tbf({443}), {443: rule})
