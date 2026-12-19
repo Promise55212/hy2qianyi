@@ -1646,6 +1646,32 @@ def guard_after(plan, ports):
     return after
 
 
+def guard_source_networks(value):
+    # Match hy2-guard's source_networks: nft may coalesce adjacent CIDRs.
+    items = value["set"] if isinstance(value, dict) and set(value) == {"set"} else [value]
+    require(isinstance(items, list) and items, "名单地址集合异常")
+    nets = []
+    try:
+        for item in items:
+            if isinstance(item, dict) and set(item) == {"range"}:
+                bounds = item["range"]
+                require(isinstance(bounds, list) and len(bounds) == 2
+                        and all(isinstance(addr, str) for addr in bounds), "名单地址范围异常")
+                first, last = map(ipaddress.ip_address, bounds)
+                nets.extend(ipaddress.summarize_address_range(first, last))
+            elif isinstance(item, dict) and set(item) == {"prefix"}:
+                prefix = item["prefix"]
+                require(isinstance(prefix, dict) and isinstance(prefix.get("addr"), str)
+                        and type(prefix.get("len")) is int, "名单地址前缀异常")
+                nets.append(ipaddress.ip_network((prefix["addr"], prefix["len"])))
+            else:
+                require(isinstance(item, str), "名单地址格式异常")
+                nets.append(ipaddress.ip_network(item))
+        return list(ipaddress.collapse_addresses(nets))
+    except (KeyError, TypeError, ValueError):
+        raise MigrationError("名单地址格式异常") from None
+
+
 def verify_guard_rules(raw, state, entries):
     expected = {f"hy2-guard-pause:{p}": ("input", p, None) for p in state["paused"]}
     for port, net in entries:
@@ -1659,12 +1685,6 @@ def verify_guard_rules(raw, state, entries):
         for suffix in ((":4", ":6") if key.startswith("allow:") else ("",)):
             name = "hy2-guard-" + key + suffix
             expected[f"{name} jieshu-node:{token}"] = expected.pop(name)
-
-    def network(value):
-        if isinstance(value, dict):
-            prefix = value["prefix"]
-            value = f"{prefix['addr']}/{prefix['len']}"
-        return str(ipaddress.ip_network(value))
 
     chains = {}
     for item in raw["nftables"]:
@@ -1688,15 +1708,16 @@ def verify_guard_rules(raw, state, entries):
             require(match == {"left": {"meta": {"key": "iifname"}}, "op": "!=", "right": "lo"},
                     "暂停规则异常")
         elif not nets:
-            require(match == {"left": {"meta": {"key": "nfproto"}}, "op": "==", "right": "ipv"+comment.split()[0][-1]},
+            family = comment.split()[0][-1]
+            require(any(match == {"left": {"meta": {"key": "nfproto"}}, "op": "==", "right": value}
+                        for value in ("ipv" + family, 2 if family == "4" else 10)),
                     "白名单协议族异常")
         else:
             proto = "ip" if ipaddress.ip_network(nets[0]).version == 4 else "ip6"
-            right = match["right"]
-            values = right["set"] if isinstance(right, dict) and "set" in right else [right]
+            wanted = list(ipaddress.collapse_addresses(map(ipaddress.ip_network, nets)))
             require(match["left"] == {"payload": {"protocol": proto, "field": "saddr"}}
                     and match["op"] == ("==" if chain == "pre" else "!=")
-                    and {network(v) for v in values} == set(nets), "名单实际地址与持久状态不符")
+                    and guard_source_networks(match["right"]) == wanted, "名单实际地址与持久状态不符")
     require(not expected and chains == {"input": ("input", -20, "accept"), "pre": ("prerouting", -150, "accept")},
             "手工防火墙缺少规则或链异常")
 

@@ -1022,6 +1022,48 @@ class GuardDataTests(unittest.TestCase):
         with self.assertRaises(q.MigrationError):
             q.verify_guard_rules({"nftables": rows}, state, set())
 
+    def verify_allowlist(self, networks, right, *, family=4, empty_family=None):
+        state = dict(schema=1, paused=[], bans={}, allowed={"40000": networks})
+        rows = [{"chain": dict(name=name, hook=hook, prio=prio, policy="accept")}
+                for name, hook, prio in (("pre", "prerouting", -150), ("input", "input", -20))]
+        dest = dict(match=dict(left=dict(payload=dict(protocol="udp", field="dport")), op="==", right=40000))
+        for version in (4, 6):
+            if version == family:
+                proto = "ip" if version == 4 else "ip6"
+                match = dict(left=dict(payload=dict(protocol=proto, field="saddr")), op="!=", right=right)
+            else:
+                match = dict(left=dict(meta=dict(key="nfproto")), op="==",
+                             right=f"ipv{version}" if empty_family is None else empty_family)
+            rows.append({"rule": dict(chain="input", comment=f"hy2-guard-allow:40000:{version}",
+                                      expr=[dict(match=match), dest, dict(counter={}), dict(drop=None)])})
+        q.verify_guard_rules({"nftables": rows}, state, set())
+
+    def test_live_allowlist_accepts_equivalent_nft_representations(self):
+        # nftables 1.1.3 on Debian 13 folds adjacent addresses into a prefix inside a set.
+        for family, networks, address, length in (
+                (4, ["192.0.2.0/32", "192.0.2.1/32"], "192.0.2.0", 31),
+                (4, ["192.0.2.0/25", "192.0.2.128/25"], "192.0.2.0", 24),
+                (6, ["2001:db8::/128", "2001:db8::1/128"], "2001:db8::", 127)):
+            with self.subTest(networks=networks):
+                self.verify_allowlist(networks, {"set": [{"prefix": {"addr": address, "len": length}}]},
+                                      family=family)
+        self.verify_allowlist(["192.0.2.1/32", "192.0.2.2/32"],
+                              {"range": ["192.0.2.1", "192.0.2.2"]}, empty_family=10)
+        self.verify_allowlist(["2001:db8::/127"], {"set": [{"range": ["2001:db8::", "2001:db8::1"]}]},
+                              family=6, empty_family=2)
+        self.verify_allowlist(["192.0.2.1/32", "192.0.2.3/32"], {"set": ["192.0.2.3", "192.0.2.1"]})
+
+    def test_live_allowlist_rejects_different_addresses_and_wrong_family(self):
+        for right in ({"set": [{"prefix": {"addr": "192.0.2.0", "len": 30}}]},
+                      {"range": ["192.0.2.0", "192.0.2.2"]},
+                      {"range": ["192.0.2.1", "192.0.2.0"]},
+                      {"set": ["192.0.2.0", "2001:db8::1"]},
+                      "192.0.2.0"):
+            with self.subTest(right=right), self.assertRaises(q.MigrationError):
+                self.verify_allowlist(["192.0.2.0/32", "192.0.2.1/32"], right)
+        with self.assertRaisesRegex(q.MigrationError, "协议族"):
+            self.verify_allowlist(["192.0.2.1/32"], "192.0.2.1", empty_family=2)
+
     def test_guard_program_versions(self):
         host = q.Host(Path("/run"))
         for digest in (q.GUARD_SHA, q.OWNED_GUARD_SHA, q.V3_GUARD_SHA, "0"*64):
